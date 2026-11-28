@@ -8,11 +8,14 @@ token storage so we do not re-authenticate on every message.
 import json
 import logging
 import os
+import random
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
 import paho.mqtt.client as mqtt
+import requests
 from garminconnect import (
     Garmin,
     GarminConnectAuthenticationError,
@@ -32,6 +35,11 @@ garmin_user = os.environ["GARMIN_USER"]
 garmin_pass = os.environ["GARMIN_PASS"]
 tokenstore = os.environ.get("GARMIN_TOKENSTORE", "/data/garminconnect")
 tokenstore_path = str(Path(tokenstore).expanduser())
+
+# Transient upload errors are retried with exponential backoff + jitter.
+# Runs inside the MQTT callback (blocks the network loop), so keep the total small.
+upload_retries = int(os.environ.get("UPLOAD_RETRIES", "5"))  # total attempts
+upload_backoff = float(os.environ.get("UPLOAD_BACKOFF", "2"))  # seconds, doubles each retry
 
 verbose = os.environ.get("VERBOSE", "").lower() in ("1", "true", "yes")
 
@@ -132,13 +140,17 @@ def on_message(client, userdata, msg):
         log.info("Blood pressure data uploaded to Garmin Connect")
     except GarminConnectTooManyRequestsError as exc:
         log.error("Garmin rate-limit hit: %s", exc)
-    except (GarminConnectAuthenticationError, GarminConnectConnectionError) as exc:
+    except (
+        GarminConnectAuthenticationError,
+        GarminConnectConnectionError,
+        requests.exceptions.RequestException,  # e.g. connection reset by peer
+    ) as exc:
+        # Never let an exception escape the MQTT callback: it kills loop_forever().
         log.error("Garmin upload failed: %s", exc)
 
 
 def upload_blood_pressure(systolic: float, diastolic: float, pulse: float) -> None:
     """Upload BP measurement; on auth failure re-login once and retry."""
-    global garmin
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     def _do_upload() -> None:
@@ -149,12 +161,28 @@ def upload_blood_pressure(systolic: float, diastolic: float, pulse: float) -> No
             pulse=pulse,
         )
 
-    try:
-        _do_upload()
-    except GarminConnectAuthenticationError as exc:
-        log.warning("Auth error during upload (%s) — re-initialising Garmin client", exc)
-        garmin = None
-        _do_upload()
+    def _upload_with_auth_retry() -> None:
+        global garmin
+        try:
+            _do_upload()
+        except GarminConnectAuthenticationError as exc:
+            log.warning("Auth error during upload (%s) — re-initialising Garmin client", exc)
+            garmin = None
+            _do_upload()
+
+    for attempt in range(1, upload_retries + 1):
+        try:
+            _upload_with_auth_retry()
+            return
+        except (GarminConnectConnectionError, requests.exceptions.RequestException) as exc:
+            if attempt == upload_retries:
+                raise
+            delay = upload_backoff * 2 ** (attempt - 1) * random.uniform(0.8, 1.2)
+            log.warning(
+                "Garmin upload attempt %d/%d failed (%s) — retrying in %.1fs",
+                attempt, upload_retries, exc, delay,
+            )
+            time.sleep(delay)
 
 
 # --- Main ------------------------------------------------------------------ #
