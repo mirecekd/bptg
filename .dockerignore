@@ -1,0 +1,7 @@
+memory-bank/
+preview/
+env.sh
+.git/
+.github/
+__pycache__/
+*.pyc
