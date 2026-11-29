@@ -1,3 +1,5 @@
 env.sh
 memory-bank/
 preview/
+__pycache__/
+*.pyc
